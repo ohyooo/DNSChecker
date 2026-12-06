@@ -467,8 +467,7 @@ fn main() {
             cx.new(|cx| Root::new(checker, window, cx))
         }) {
             eprintln!("DNSChecker could not open its window: {err}");
-            cx.quit();
-            return;
+            std::process::exit(1);
         }
         cx.activate(true);
     })
