@@ -1,9 +1,10 @@
 # DNSChecker Architecture
 
-DNSChecker has a small frontend and a native Tauri backend. The frontend owns
-editing, progress display, and clipboard behavior. The backend owns parsing DNS
-server definitions, executing the requested DNS protocol, and returning complete
-result objects to the UI.
+DNSChecker is a native GPUI application. `src/main.rs` manages editing, progressive
+results and clipboard actions. `src/dns.rs` parses resolver definitions and executes
+queries independently of GPUI. A dedicated Tokio worker runs at most the selected
+number of lookups and reports results to the GPUI event loop by line number.
+Malformed server lines fail individually; invalid shared settings stop the run.
 
 ## Protocol Contract
 
@@ -23,7 +24,7 @@ still verifying the certificate for `dot.pub`.
 
 ## TLS Verification
 
-DoT is implemented directly in `src-tauri/src/lib.rs` because the upstream
+DoT is implemented directly in `src/dns.rs` because the upstream
 Hickory DoT connector disables SNI. Some public resolvers require SNI and normal
 server identity during the TLS handshake.
 
@@ -49,7 +50,8 @@ without losing diagnostic detail.
 
 ## Test Data
 
-Protocol tests use domestic public resolvers as first-class coverage targets:
+The default tests use parser fixtures and local UDP/TCP responses. Opt-in live
+protocol tests target these public resolvers:
 
 - AliDNS: `223.5.5.5`, `2400:3200:baba::1`, `dns.alidns.com`
 - DNSPod: `119.29.29.29`, `dot.pub`

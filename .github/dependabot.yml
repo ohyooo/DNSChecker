@@ -1,18 +1,16 @@
 version: 2
 updates:
-  - package-ecosystem: npm
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: daily
-    groups:
-      npm-dependencies:
-        patterns:
-          - "*"
-
-  - package-ecosystem: cargo
-    directory: /src-tauri
-    schedule:
-      interval: daily
+    # GPUI 0.2.2 pulls in xattr 0.2.3, which still needs libc::ENOATTR on Linux.
+    # Revisit both limits when GPUI no longer depends on this xattr version.
+    ignore:
+      - dependency-name: libc
+        versions: [">=0.2.190"]
+      - dependency-name: mio
+        versions: [">=1.2.5"]
     groups:
       cargo-dependencies:
         patterns:

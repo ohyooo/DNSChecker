@@ -11,7 +11,6 @@ use hickory_resolver::{
 };
 use rustls::{crypto::ring::default_provider, pki_types::ServerName, ClientConfig};
 use rustls_platform_verifier::BuilderVerifierExt;
-use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
     str::FromStr,
@@ -21,58 +20,28 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::Semaphore,
     task::JoinSet,
     time::timeout as tokio_timeout,
 };
 use tokio_rustls::TlsConnector;
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct CheckResult {
-    #[serde(default)]
-    line: u32,
-    server: String,
-    protocol: Option<String>,
-    domain: String,
-    #[serde(rename = "type")]
-    type_name: String,
-    #[serde(default)]
-    duration_ms: f64,
-    #[serde(default)]
-    answers: Vec<String>,
-    #[serde(default)]
-    expected: Vec<String>,
-    matched: Option<bool>,
-    status: String,
-    error: Option<String>,
-    response_code: Option<String>,
+#[derive(Debug)]
+pub struct CheckResult {
+    pub line: u32,
+    pub server: String,
+    pub duration_ms: f64,
+    pub answers: Vec<String>,
+    pub error: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct BatchCheckResponse {
-    results: Vec<CheckResult>,
-    total: u32,
-    ok: u32,
-    failed: u32,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct ExpandServersResponse {
-    servers: String,
-    changed: bool,
-    error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SingleCheckRequest {
-    line: u32,
-    server: String,
-    domain: String,
-    type_name: String,
-    expected: String,
-    bootstrap: String,
-    timeout: String,
+pub struct BatchRequest {
+    pub servers: String,
+    pub domain: String,
+    pub type_name: String,
+    pub expected: String,
+    pub bootstrap: String,
+    pub timeout: String,
+    pub concurrency: String,
 }
 
 #[derive(Debug, Clone)]
@@ -86,163 +55,98 @@ struct ParsedServer {
     bootstrap: Vec<IpAddr>,
 }
 
-#[tauri::command]
-async fn check_servers(
-    servers: String,
-    domain: String,
-    type_name: String,
-    expected: String,
-    bootstrap: String,
-    timeout: String,
-    concurrency: String,
-) -> Result<BatchCheckResponse, String> {
-    let timeout = parse_timeout(&timeout)?;
-    let concurrency = parse_concurrency(&concurrency);
-    let global_bootstrap = parse_bootstrap_list(&bootstrap)?;
-    let expected_values = parse_expected(&expected);
-    let record_type = parse_record_type(&type_name)?;
-    let parsed_servers = parse_servers(&servers, &global_bootstrap)?;
-
-    let total = parsed_servers.len() as u32;
-    let semaphore = Arc::new(Semaphore::new(concurrency));
-    let mut tasks = JoinSet::new();
-
-    for server in parsed_servers {
-        let semaphore = Arc::clone(&semaphore);
-        let domain = domain.clone();
-        let type_name = type_name.clone();
-        let expected_values = expected_values.clone();
-        tasks.spawn(async move {
-            let _permit = semaphore
-                .acquire_owned()
-                .await
-                .map_err(|err| format!("failed to acquire semaphore: {err}"))?;
-            Ok::<CheckResult, String>(
-                check_single_server(
-                    server,
-                    domain,
-                    type_name,
-                    expected_values,
-                    record_type,
-                    timeout,
-                )
-                .await,
-            )
-        });
-    }
-
-    let mut results = Vec::with_capacity(total as usize);
-    let mut ok = 0u32;
-
-    while let Some(joined) = tasks.join_next().await {
-        let result = joined.map_err(|err| format!("DNS task join failed: {err}"))??;
-        if result.status == "ok" {
-            ok += 1;
-        }
-        results.push(result);
-    }
-
-    results.sort_by_key(|item| item.line);
-    Ok(BatchCheckResponse {
-        failed: total.saturating_sub(ok),
-        ok,
-        total,
-        results,
-    })
+pub fn is_server_line(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && !line.starts_with('#')
 }
 
-#[tauri::command]
-async fn expand_servers(
-    servers: String,
-    bootstrap: String,
-    timeout: String,
-    domain: String,
-    type_name: String,
-    expected: String,
-    concurrency: String,
-) -> Result<ExpandServersResponse, String> {
-    let _ = (bootstrap, timeout, domain, type_name, expected, concurrency);
-    Ok(ExpandServersResponse {
-        servers,
-        changed: false,
-        error: None,
-    })
-}
-
-#[tauri::command]
-async fn check_server(request: SingleCheckRequest) -> Result<CheckResult, String> {
+pub async fn check_servers(
+    request: BatchRequest,
+    mut on_result: impl FnMut(CheckResult) -> bool,
+) -> Result<(), String> {
     let timeout = parse_timeout(&request.timeout)?;
-    let global_bootstrap = parse_bootstrap_list(&request.bootstrap)?;
-    let expected_values = parse_expected(&request.expected);
+    let concurrency = parse_concurrency(&request.concurrency);
+    let bootstrap = parse_bootstrap_list(&request.bootstrap)?;
+    let expected = parse_expected(&request.expected);
     let record_type = parse_record_type(&request.type_name)?;
-    let server = parse_server_line(request.line, request.server.trim(), &global_bootstrap)?;
+    let domain = request.domain.trim();
+    Name::from_str(domain).map_err(|err| format!("invalid query domain: {err}"))?;
 
-    Ok(check_single_server(
-        server,
-        request.domain,
-        request.type_name,
-        expected_values,
-        record_type,
-        timeout,
-    )
-    .await)
+    let mut rows = request
+        .servers
+        .lines()
+        .enumerate()
+        .filter(|(_, row)| is_server_line(row));
+    let mut pending = JoinSet::new();
+    loop {
+        while pending.len() < concurrency {
+            let Some((index, row)) = rows.next() else {
+                break;
+            };
+            let line = (index + 1) as u32;
+            let row = row.trim();
+            match parse_server_line(line, row, &bootstrap) {
+                Ok(server) => {
+                    let domain = domain.to_string();
+                    let expected = expected.clone();
+                    pending.spawn(check_single_server(
+                        server,
+                        domain,
+                        expected,
+                        record_type,
+                        timeout,
+                    ));
+                }
+                Err(error) => {
+                    if !on_result(CheckResult {
+                        line,
+                        server: row.to_string(),
+                        duration_ms: 0.,
+                        answers: Vec::new(),
+                        error: Some(error),
+                    }) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let Some(result) = pending.join_next().await else {
+            return Ok(());
+        };
+        if !on_result(result.map_err(|err| format!("DNS task join failed: {err}"))?) {
+            return Ok(());
+        }
+    }
 }
 
 async fn check_single_server(
     server: ParsedServer,
     domain: String,
-    type_name: String,
     expected_values: Vec<String>,
     record_type: RecordType,
     timeout: Duration,
 ) -> CheckResult {
     let started = Instant::now();
-    match lookup_server(&server, &domain, record_type, timeout).await {
+    let (answers, error) = match lookup_server(&server, &domain, record_type, timeout).await {
         Ok(answers) => {
-            let matched = matches_expected(&answers, &expected_values);
-            let status = if matched { "ok" } else { "error" }.to_string();
-            let error = if matched {
-                None
-            } else {
-                Some(format!(
+            let error = (!matches_expected(&answers, &expected_values)).then(|| {
+                format!(
                     "expected [{}], got [{}]",
                     expected_values.join(", "),
                     answers.join(", ")
-                ))
-            };
-            CheckResult {
-                line: server.line,
-                server: server.raw,
-                protocol: Some(server.protocol),
-                domain,
-                type_name,
-                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                answers,
-                expected: expected_values,
-                matched: Some(matched),
-                status,
-                error,
-                response_code: None,
-            }
+                )
+            });
+            (answers, error)
         }
-        Err(error) => CheckResult {
-            matched: if expected_values.is_empty() {
-                None
-            } else {
-                Some(false)
-            },
-            line: server.line,
-            server: server.raw,
-            protocol: Some(server.protocol),
-            domain,
-            type_name,
-            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-            answers: Vec::new(),
-            expected: expected_values,
-            status: "error".to_string(),
-            error: Some(error),
-            response_code: None,
-        },
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    CheckResult {
+        line: server.line,
+        server: server.raw,
+        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        answers,
+        error,
     }
 }
 
@@ -491,22 +395,6 @@ fn format_rdata(data: &RData) -> String {
     }
 }
 
-fn parse_servers(input: &str, global_bootstrap: &[IpAddr]) -> Result<Vec<ParsedServer>, String> {
-    let mut items = Vec::new();
-    for (index, line) in input.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        items.push(parse_server_line(
-            (index + 1) as u32,
-            trimmed,
-            global_bootstrap,
-        )?);
-    }
-    Ok(items)
-}
-
 fn parse_server_line(
     line: u32,
     input: &str,
@@ -692,17 +580,6 @@ fn protocol_config(server: &ParsedServer) -> Result<ProtocolConfig, String> {
     }
 }
 
-pub fn run() {
-    tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![
-            check_server,
-            check_servers,
-            expand_servers
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,7 +612,118 @@ mod tests {
         );
     }
 
+    #[test]
+    fn preserves_transport_defaults_and_inline_bootstrap() {
+        assert_eq!(
+            (
+                parse("192.0.2.1").protocol.as_str(),
+                parse("192.0.2.1").port
+            ),
+            ("udp", 53)
+        );
+        let tcp = parse("tcp://[2001:db8::1]:1053");
+        assert_eq!((tcp.protocol.as_str(), tcp.port), ("tcp", 1053));
+        let tls = parse("dot://resolver.example 192.0.2.1");
+        assert_eq!(
+            (tls.protocol.as_str(), tls.host.as_str(), tls.port),
+            ("tls", "resolver.example", 853)
+        );
+        assert_eq!(tls.bootstrap, ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let https = parse("doh://resolver.example/custom");
+        assert_eq!(
+            (https.protocol.as_str(), https.port, https.path.as_deref()),
+            ("https", 443, Some("/custom"))
+        );
+    }
+
     #[tokio::test]
+    async fn loopback_tcp_uses_dns_length_prefix() {
+        use hickory_proto::rr::Record;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let size = stream.read_u16().await.unwrap();
+            let mut payload = vec![0; size as usize];
+            stream.read_exact(&mut payload).await.unwrap();
+            let mut response = Message::from_bytes(&payload).unwrap();
+            let owner = response.queries[0].name().clone();
+            response.metadata.message_type = MessageType::Response;
+            response.metadata.recursion_available = true;
+            response.add_answer(Record::from_rdata(
+                owner,
+                30,
+                RData::A(std::net::Ipv4Addr::new(192, 0, 2, 2).into()),
+            ));
+            let answer = response.to_bytes().unwrap();
+            stream.write_u16(answer.len() as u16).await.unwrap();
+            stream.write_all(&answer).await.unwrap();
+        });
+        let answers = lookup_server(
+            &parse(&format!("tcp://{addr}")),
+            "example.test",
+            RecordType::A,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(answers, ["192.0.2.2"]);
+    }
+
+    #[tokio::test]
+    async fn batch_streams_loopback_reply_and_reports_invalid_rows_independently() {
+        use hickory_proto::rr::Record;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bytes = [0u8; 4096];
+            let (size, peer) = socket.recv_from(&mut bytes).await.unwrap();
+            let mut response = Message::from_bytes(&bytes[..size]).unwrap();
+            let owner = response.queries[0].name().clone();
+            response.metadata.message_type = MessageType::Response;
+            response.metadata.recursion_available = true;
+            response.add_answer(Record::from_rdata(
+                owner,
+                30,
+                RData::A(std::net::Ipv4Addr::new(192, 0, 2, 1).into()),
+            ));
+            socket
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        let mut results = Vec::new();
+        check_servers(
+            BatchRequest {
+                servers: format!("# ignored\n\nudp://{addr}\nhttps://"),
+                domain: "example.test".into(),
+                type_name: "A".into(),
+                expected: "192.0.2.1".into(),
+                bootstrap: String::new(),
+                timeout: "2s".into(),
+                concurrency: "2".into(),
+            },
+            |result| {
+                results.push(result);
+                true
+            },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        results.sort_by_key(|result| result.line);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].line, 3);
+        assert_eq!(results[0].answers, ["192.0.2.1"]);
+        assert!(results[0].error.is_none());
+        assert_eq!(results[1].line, 4);
+        assert!(results[1].error.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires access to the named public resolver"]
     async fn live_alidns_udp_ipv6_answers_a_record() {
         let answers = lookup_server(
             &parse("udp://[2400:3200:baba::1]:53"),
@@ -750,6 +738,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires access to the named public resolver"]
     async fn live_alidns_tcp_ipv4_answers_a_record() {
         let answers = lookup_server(
             &parse("tcp://223.5.5.5:53"),
@@ -764,6 +753,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires access to the named public resolver"]
     async fn live_alidns_dot_with_hostname_and_bootstrap_answers_a_record() {
         let answers = lookup_server(
             &parse("dot://dns.alidns.com:853 223.5.5.5"),
@@ -778,6 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires access to the named public resolver"]
     async fn live_alidns_doh_with_hostname_and_bootstrap_answers_a_record() {
         let answers = lookup_server(
             &parse("https://dns.alidns.com/dns-query 223.5.5.5"),
@@ -792,6 +783,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires access to the named public resolver"]
     async fn live_dnspod_udp_ipv4_answers_a_record() {
         let answers = lookup_server(
             &parse("udp://119.29.29.29:53"),
@@ -806,6 +798,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires access to the named public resolver"]
     async fn live_dnspod_dot_with_hostname_and_bootstrap_answers_a_record() {
         let answers = lookup_server(
             &parse("dot://dot.pub:853 1.12.12.12"),
